@@ -37,7 +37,7 @@ public static class IAnalyzerResultCSharpExtensions
     public static CSharpParseOptions GetParseOptions(this IAnalyzerResult analyzerResult, IStrykerOptions options)
     {
         var parseOptions = new CSharpParseOptions(
-            options.LanguageVersion,
+            ResolveLanguageVersion(analyzerResult, options),
             DocumentationMode.None,
             preprocessorSymbols: analyzerResult.PreprocessorSymbols
         );
@@ -50,6 +50,31 @@ public static class IAnalyzerResultCSharpExtensions
         }
 
         return parseOptions;
+    }
+
+    /// <summary>
+    /// Stryker re-parses and re-compiles every source file with its own Roslyn, so it must use the
+    /// same C# language version the project actually builds with. An explicit Stryker
+    /// <c>--language-version</c> wins; otherwise fall back to the project's <c>&lt;LangVersion&gt;</c>
+    /// (e.g. <c>preview</c>) instead of Roslyn's stable Default. Without this, a project that opts
+    /// into preview syntax — such as the native <c>union</c> keyword — fails to parse (the keyword is
+    /// read as a type name, surfacing as CS0246) even though it compiles fine under <c>dotnet build</c>.
+    /// </summary>
+    private static LanguageVersion ResolveLanguageVersion(IAnalyzerResult analyzerResult, IStrykerOptions options)
+    {
+        if (options.LanguageVersion != LanguageVersion.Default)
+        {
+            return options.LanguageVersion;
+        }
+
+        var projectLanguageVersion = analyzerResult.GetPropertyOrDefault("LangVersion");
+        if (!string.IsNullOrWhiteSpace(projectLanguageVersion)
+            && LanguageVersionFacts.TryParse(projectLanguageVersion, out var parsed))
+        {
+            return parsed;
+        }
+
+        return options.LanguageVersion;
     }
 
     /// <summary>

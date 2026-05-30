@@ -197,6 +197,54 @@ public class AnalyzerResultExtensionsTests
     }
 
     [TestMethod]
+    public void GetParseOptions_ShouldUseProjectLangVersion_WhenStrykerOptionIsDefault()
+    {
+        // A project that opts into preview syntax (e.g. the native `union` keyword) sets
+        // <LangVersion>preview</LangVersion>. When no --language-version is supplied, Stryker must
+        // honour that, otherwise the preview syntax fails to parse.
+        var properties = new Dictionary<string, string> { { "LangVersion", "preview" } };
+        var analyzerResult = CreateAnalyzerResultWithProperties(properties);
+
+        var parseOptions = analyzerResult.GetParseOptions(CreateStrykerOptions(LanguageVersion.Default));
+
+        parseOptions.LanguageVersion.ShouldBe(LanguageVersion.Preview);
+    }
+
+    [TestMethod]
+    public void GetParseOptions_ShouldPreferExplicitStrykerOption_OverProjectLangVersion()
+    {
+        // An explicit --language-version is a deliberate override and must win over the project.
+        var properties = new Dictionary<string, string> { { "LangVersion", "preview" } };
+        var analyzerResult = CreateAnalyzerResultWithProperties(properties);
+
+        var parseOptions = analyzerResult.GetParseOptions(CreateStrykerOptions(LanguageVersion.CSharp13));
+
+        parseOptions.LanguageVersion.ShouldBe(LanguageVersion.CSharp13);
+    }
+
+    [TestMethod]
+    [DataRow(null)]
+    [DataRow("")]
+    [DataRow("not-a-version")]
+    public void GetParseOptions_ShouldFallBackToOptionDefault_WhenProjectLangVersionMissingOrUnparsable(string langVersion)
+    {
+        var properties = new Dictionary<string, string>();
+        if (langVersion is not null)
+        {
+            properties["LangVersion"] = langVersion;
+        }
+        var analyzerResult = CreateAnalyzerResultWithProperties(properties);
+
+        var parseOptions = analyzerResult.GetParseOptions(CreateStrykerOptions(LanguageVersion.Default));
+
+        // Behaviour must be identical to passing Default straight through (Roslyn maps Default to a
+        // concrete effective version), and must NOT have leaked into a preview language version.
+        var effectiveDefault = new CSharpParseOptions(LanguageVersion.Default).LanguageVersion;
+        parseOptions.LanguageVersion.ShouldBe(effectiveDefault);
+        parseOptions.LanguageVersion.ShouldNotBe(LanguageVersion.Preview);
+    }
+
+    [TestMethod]
     [DataRow("Features", "InterceptorsPreview", "InterceptorsPreview", null)]
     [DataRow("Features", "InterceptorsPreview;FunctionPointers", "InterceptorsPreview", "FunctionPointers")]
     public void GetParseOptions_ShouldEnableFeatures_WhenPropertyIsSet(string propertyName, string propertyValue, string expectedFeature1, string expectedFeature2)
