@@ -50,6 +50,54 @@ public class ProjectOrchestratorTests : BuildAnalyzerTestsBase
     }
 
     [TestMethod]
+    public void ResolveTestRunner_SwitchesToMtp_WhenDefaultVsTestAndAllTestProjectsAreMtpApps()
+    {
+        var resolved = ProjectOrchestrator.ResolveTestRunner(
+            Stryker.Abstractions.Options.TestRunner.VsTest,
+            [MtpTestProject(isMtp: true), MtpTestProject(isMtp: true)]);
+
+        resolved.ShouldBe(Stryker.Abstractions.Options.TestRunner.MicrosoftTestPlatform);
+    }
+
+    [TestMethod]
+    public void ResolveTestRunner_StaysVsTest_WhenAnyTestProjectIsNotAnMtpApp()
+    {
+        // One runner serves every test project; switching when only some are MTP could break the rest.
+        var resolved = ProjectOrchestrator.ResolveTestRunner(
+            Stryker.Abstractions.Options.TestRunner.VsTest,
+            [MtpTestProject(isMtp: true), MtpTestProject(isMtp: false)]);
+
+        resolved.ShouldBe(Stryker.Abstractions.Options.TestRunner.VsTest);
+    }
+
+    [TestMethod]
+    public void ResolveTestRunner_StaysVsTest_WhenNoTestProjectsResolved()
+    {
+        var resolved = ProjectOrchestrator.ResolveTestRunner(
+            Stryker.Abstractions.Options.TestRunner.VsTest, []);
+
+        resolved.ShouldBe(Stryker.Abstractions.Options.TestRunner.VsTest);
+    }
+
+    [TestMethod]
+    public void ResolveTestRunner_HonoursExplicitlySelectedRunner_EvenForMtpApps()
+    {
+        var resolved = ProjectOrchestrator.ResolveTestRunner(
+            Stryker.Abstractions.Options.TestRunner.MicrosoftTestPlatform,
+            [MtpTestProject(isMtp: false)]);
+
+        resolved.ShouldBe(Stryker.Abstractions.Options.TestRunner.MicrosoftTestPlatform);
+    }
+
+    private static IAnalyzerResult MtpTestProject(bool isMtp)
+    {
+        var mock = new Mock<IAnalyzerResult>();
+        mock.SetupGet(g => g.Properties)
+            .Returns(new Dictionary<string, string> { ["IsTestingPlatformApplication"] = isMtp ? "true" : "false" });
+        return mock.Object;
+    }
+
+    [TestMethod]
     public async Task ShouldInitializeEachProjectInSolution()
     {
         // arrange
