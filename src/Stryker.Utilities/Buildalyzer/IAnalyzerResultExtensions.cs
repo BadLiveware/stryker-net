@@ -170,9 +170,19 @@ public static class IAnalyzerResultExtensions
 
     public static bool IsTestProject(this IEnumerable<IAnalyzerResult> analyzerResults) => analyzerResults.Any(x => x.IsTestProject());
 
+    /// <summary>
+    /// True when the test project is a Microsoft.Testing.Platform application (e.g. an xunit.v3
+    /// project, or anything with <c>UseMicrosoftTestingPlatform</c>). MTP apps run their tests in
+    /// their own process, where the VSTest runner's in-process data collector cannot observe them:
+    /// coverage capture comes back empty and env-var mutant activation never reaches the test run.
+    /// Such projects must be driven through the Microsoft.Testing.Platform runner instead.
+    /// </summary>
+    public static bool IsTestingPlatformApplication(this IAnalyzerResult analyzerResult) =>
+        bool.TryParse(analyzerResult.GetPropertyOrDefault("IsTestingPlatformApplication"), out var isMtp) && isMtp;
+
     private static bool IsTestProject(this IAnalyzerResult analyzerResult)
     {
-        if (bool.TryParse(analyzerResult.GetPropertyOrDefault("IsTestingPlatformApplication"), out var isTestingPlatformApplication) && isTestingPlatformApplication)
+        if (analyzerResult.IsTestingPlatformApplication())
         {
             return true;
         }

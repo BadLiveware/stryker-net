@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using Buildalyzer;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Mono.Cecil;
@@ -16,6 +17,7 @@ using Stryker.Core.MutationTest;
 using Stryker.Core.ProjectComponents.SourceProjects;
 using Stryker.TestRunner.VsTest;
 using Stryker.TestRunner.MicrosoftTestPlatform;
+using Stryker.Utilities.Buildalyzer;
 
 namespace Stryker.Core.Initialisation;
 
@@ -65,7 +67,7 @@ public sealed class ProjectOrchestrator : IProjectOrchestrator
         _initializationProcess.BuildProjects(options, projectInfos);
 
         // create a test runner based on the selected option
-        _runner = runner ?? CreateTestRunner(options);
+        _runner = runner ?? CreateTestRunner(options, projectInfos);
         _mutationTestExecutor.TestRunner = _runner;
         InitializeDashboardProjectInformation(options, projectInfos.First());
         var inputs = await _initializationProcess.GetMutationTestInputsAsync(options, projectInfos, _runner);
@@ -78,14 +80,50 @@ public sealed class ProjectOrchestrator : IProjectOrchestrator
         return mutationTestProcesses;
     }
 
-    private ITestRunner CreateTestRunner(IStrykerOptions options)
+    private ITestRunner CreateTestRunner(IStrykerOptions options, IReadOnlyCollection<SourceProjectInfo> projectInfos)
     {
-        return options.TestRunner switch
+        var testAnalyzerResults = projectInfos
+            .Where(p => p.TestProjectsInfo?.AnalyzerResults is not null)
+            .SelectMany(p => p.TestProjectsInfo.AnalyzerResults)
+            .ToList();
+
+        var resolvedRunner = ResolveTestRunner(options.TestRunner, testAnalyzerResults);
+        if (resolvedRunner != options.TestRunner)
+        {
+            _logger.LogWarning(
+                "All test projects are Microsoft.Testing.Platform applications (e.g. xunit.v3), which the " +
+                "VSTest runner cannot cover or mutate (it would report a 0% score). Switching to the " +
+                "Microsoft.Testing.Platform runner. Pass --test-runner explicitly to override this.");
+        }
+
+        return resolvedRunner switch
         {
             Stryker.Abstractions.Options.TestRunner.VsTest => new VsTestRunnerPool(options, fileSystem: _fileResolver.FileSystem),
             Stryker.Abstractions.Options.TestRunner.MicrosoftTestPlatform => new MicrosoftTestPlatformRunnerPool(options),
-            _ => throw new InputException($"Unknown test runner: {options.TestRunner}")
+            _ => throw new InputException($"Unknown test runner: {resolvedRunner}")
         };
+    }
+
+    /// <summary>
+    /// The VSTest runner cannot drive Microsoft.Testing.Platform test projects (e.g. xunit.v3):
+    /// their tests run out-of-process, so its in-process data collector captures no coverage and
+    /// its env-var mutant activation never reaches the test run, producing a 0% score and a
+    /// "coverage capture failed" error. When the (default) VSTest runner is selected but every test
+    /// project is an MTP application, switch to the Microsoft.Testing.Platform runner. An explicit
+    /// non-VSTest <c>--test-runner</c>, or any mix of MTP and non-MTP test projects, is left alone.
+    /// </summary>
+    internal static Stryker.Abstractions.Options.TestRunner ResolveTestRunner(
+        Stryker.Abstractions.Options.TestRunner selected,
+        IReadOnlyCollection<IAnalyzerResult> testAnalyzerResults)
+    {
+        if (selected != Stryker.Abstractions.Options.TestRunner.VsTest)
+        {
+            return selected;
+        }
+
+        return testAnalyzerResults.Count > 0 && testAnalyzerResults.All(r => r.IsTestingPlatformApplication())
+            ? Stryker.Abstractions.Options.TestRunner.MicrosoftTestPlatform
+            : selected;
     }
 
     private void InitializeDashboardProjectInformation(IStrykerOptions options, SourceProjectInfo projectInfo)
