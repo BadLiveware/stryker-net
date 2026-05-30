@@ -54,6 +54,19 @@ internal class TestableRunner : SingleMicrosoftTestPlatformRunner
         return CoverageRunResult.Create(testId, confidence, Array.Empty<int>(), Array.Empty<int>(), Array.Empty<int>());
     }
 
+    // Fan a batch back out to the per-test coverage handler so existing pool tests keep driving
+    // coverage one test at a time without spinning up real servers.
+    internal override async Task<IReadOnlyList<ICoverageRunResult>> RunTestBatchForCoverageAsync(
+        string assembly, IReadOnlyList<TestNode> tests, IReadOnlyList<string> testIds, CoverageConfidence confidence)
+    {
+        var results = new List<ICoverageRunResult>(tests.Count);
+        for (var i = 0; i < tests.Count; i++)
+        {
+            results.Add(await RunSingleTestForCoverageAsync(assembly, tests[i], testIds[i], confidence).ConfigureAwait(false));
+        }
+        return results;
+    }
+
     public override void Dispose(bool disposing)
     {
         _onDispose?.Invoke();

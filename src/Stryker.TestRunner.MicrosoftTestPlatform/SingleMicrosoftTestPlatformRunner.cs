@@ -140,63 +140,72 @@ public class SingleMicrosoftTestPlatformRunner : IDisposable
     }
 
     /// <summary>
-    /// Runs a single test in isolation to capture its per-test coverage data.
-    /// The flow is: start server → run one test → stop server (triggers coverage flush) → read coverage file.
-    /// This is used by the pool's CaptureCoverageTestByTest method.
+    /// Captures coverage for a single test. A one-test batch passed to
+    /// <see cref="RunTestBatchForCoverageAsync"/>; kept for callers/tests that drive one test at a time.
     /// </summary>
     internal virtual async Task<ICoverageRunResult> RunSingleTestForCoverageAsync(
         string assembly, TestNode test, string testId, CoverageConfidence confidence)
+        => (await RunTestBatchForCoverageAsync(assembly, new[] { test }, new[] { testId }, confidence)
+            .ConfigureAwait(false))[0];
+
+    /// <summary>
+    /// Runs a batch of tests in a single server lifecycle to capture their combined coverage, then
+    /// attributes that union to every test in the batch. The flow is: start server → run the batch →
+    /// stop server (triggers the MutantControl ProcessExit coverage flush) → read the coverage file.
+    /// A batch of K tests costs one server restart instead of K, which is what lets per-test coverage
+    /// scale to large suites (the restart is the dominant cost).
+    ///
+    /// The attribution is a safe over-approximation: a mutant is only reported NoCoverage when no test
+    /// in any batch covered it, so no genuinely-covered mutant is ever missed. A batched test is merely
+    /// credited with mutants its batch-mates covered, so during mutation testing it runs against a few
+    /// extra tests rather than producing a false survival. This is why batched results use
+    /// <see cref="CoverageConfidence.Normal"/> (not Exact): the union must not be trusted to exclude
+    /// any test from a mutant it actually covers.
+    /// </summary>
+    internal virtual async Task<IReadOnlyList<ICoverageRunResult>> RunTestBatchForCoverageAsync(
+        string assembly, IReadOnlyList<TestNode> tests, IReadOnlyList<string> testIds, CoverageConfidence confidence)
     {
         try
         {
             DeleteCoverageFile();
 
             var server = await GetOrCreateServerAsync(assembly).ConfigureAwait(false);
-            await server.RunTestsAsync(new[] { test }).ConfigureAwait(false);
+            await server.RunTestsAsync(tests.ToArray()).ConfigureAwait(false);
             await StopAndRemoveServerAsync(assembly).ConfigureAwait(false);
 
             var (coveredMutants, staticMutants) = ReadCoverageData();
 
             DeleteCoverageFile();
 
-            // Empty coverage likely means the process was force-killed before FlushCoverageToFile ran
+            // Empty coverage likely means the process was force-killed before FlushCoverageToFile ran.
             if (coveredMutants.Count == 0 && staticMutants.Count == 0)
             {
                 _logger.LogWarning(
-                    "{RunnerId}: No coverage data captured for test {TestId} — coverage file was empty or missing. Marking as Dubious.",
-                    _runnerId, testId);
+                    "{RunnerId}: No coverage data captured for a batch of {TestCount} test(s) — coverage file was empty or missing. Marking as Dubious.",
+                    _runnerId, tests.Count);
 
-                return CoverageRunResult.Create(
-                    testId,
-                    CoverageConfidence.Dubious,
-                    coveredMutants,
-                    staticMutants,
-                    Array.Empty<int>());
+                return testIds
+                    .Select(id => CoverageRunResult.Create(id, CoverageConfidence.Dubious, coveredMutants, staticMutants, Array.Empty<int>()))
+                    .ToList();
             }
 
             _logger.LogDebug(
-                "{RunnerId}: Test {TestId} covers {CoveredCount} mutants ({StaticCount} static)",
-                _runnerId, testId, coveredMutants.Count, staticMutants.Count);
+                "{RunnerId}: Batch of {TestCount} test(s) covers {CoveredCount} mutants ({StaticCount} static)",
+                _runnerId, tests.Count, coveredMutants.Count, staticMutants.Count);
 
-            return CoverageRunResult.Create(
-                testId,
-                confidence,
-                coveredMutants,
-                staticMutants,
-                Array.Empty<int>());
+            return testIds
+                .Select(id => CoverageRunResult.Create(id, confidence, coveredMutants, staticMutants, Array.Empty<int>()))
+                .ToList();
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "{RunnerId}: Failed to capture coverage for test {TestId}", _runnerId, testId);
+            _logger.LogWarning(ex, "{RunnerId}: Failed to capture coverage for a batch of {TestCount} test(s)", _runnerId, tests.Count);
             try { await StopAndRemoveServerAsync(assembly).ConfigureAwait(false); }
             catch { /* best-effort cleanup to prevent server leak */ }
             DeleteCoverageFile();
-            return CoverageRunResult.Create(
-                testId,
-                CoverageConfidence.Dubious,
-                Array.Empty<int>(),
-                Array.Empty<int>(),
-                Array.Empty<int>());
+            return testIds
+                .Select(id => CoverageRunResult.Create(id, CoverageConfidence.Dubious, Array.Empty<int>(), Array.Empty<int>(), Array.Empty<int>()))
+                .ToList();
         }
     }
 
