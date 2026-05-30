@@ -97,14 +97,19 @@ public sealed class MicrosoftTestPlatformRunnerPool : ITestRunner
         return results;
     }
 
+    // Number of tests whose coverage is captured per server restart. Restarting the test host (to
+    // flush MutantControl's coverage on ProcessExit) dominates capture cost, so batching turns N
+    // restarts into ceil(N / CoverageBatchSize) — the difference between an impractical ~1000 restarts
+    // and ~20 on a large suite. Larger batches capture faster but attribute coverage more coarsely
+    // (each mutant then runs against more tests during mutation testing), so this is a balance. A batch
+    // of 1 reproduces exact per-test coverage.
+    private const int CoverageBatchSize = 50;
+
     public IEnumerable<ICoverageRunResult> CaptureCoverage(IProjectAndTests project)
     {
         if (_options.OptimizationMode.HasFlag(OptimizationModes.CoverageBasedTest))
         {
-            // MTP always restarts the test host between tests (to trigger ProcessExit coverage flush),
-            // so per-test coverage is always captured in isolation — use Exact confidence regardless
-            // of whether perTest or perTestInIsolation was requested.
-            return CaptureCoverageTestByTest(CoverageConfidence.Exact);
+            return CaptureCoverageTestByTest();
         }
 
         return CaptureCoverageInOneGo(project);
@@ -166,8 +171,7 @@ public sealed class MicrosoftTestPlatformRunnerPool : ITestRunner
         }
     }
 
-    private IEnumerable<ICoverageRunResult> CaptureCoverageTestByTest(
-        CoverageConfidence confidence)
+    private IEnumerable<ICoverageRunResult> CaptureCoverageTestByTest()
     {
         _logger.LogInformation("Starting per-test coverage capture for MTP runner");
 
@@ -178,39 +182,70 @@ public sealed class MicrosoftTestPlatformRunnerPool : ITestRunner
 
         try
         {
-            var allTests = new List<(string Assembly, TestNode Test, string TestId)>();
+            // perTestInIsolation (the CaptureCoveragePerTest flag) captures each test exactly in its own
+            // server lifecycle, trading speed for accuracy; plain perTest batches for speed. A batch's
+            // coverage is attributed to all its tests, so batches > 1 are a coarse (but safe)
+            // over-approximation and must not carry Exact confidence.
+            var isolated = _options.OptimizationMode.HasFlag(OptimizationModes.CaptureCoveragePerTest);
+            var batchSize = isolated ? 1 : CoverageBatchSize;
+            var confidence = isolated ? CoverageConfidence.Exact : CoverageConfidence.Normal;
+
+            var batches = new List<(string Assembly, List<TestNode> Tests, List<string> TestIds)>();
+            var testCount = 0;
             foreach (var (assembly, tests) in _testsByAssembly)
             {
+                var batchTests = new List<TestNode>();
+                var batchIds = new List<string>();
                 foreach (var test in tests)
                 {
-                    if (_testDescriptions.TryGetValue(test.Uid, out var desc))
+                    if (!_testDescriptions.TryGetValue(test.Uid, out var desc))
                     {
-                        allTests.Add((assembly, test, desc.Id));
+                        continue;
                     }
+
+                    batchTests.Add(test);
+                    batchIds.Add(desc.Id);
+                    testCount++;
+
+                    if (batchTests.Count >= batchSize)
+                    {
+                        batches.Add((assembly, batchTests, batchIds));
+                        batchTests = new List<TestNode>();
+                        batchIds = new List<string>();
+                    }
+                }
+
+                if (batchTests.Count > 0)
+                {
+                    batches.Add((assembly, batchTests, batchIds));
                 }
             }
 
-            _logger.LogInformation("Capturing per-test coverage for {TestCount} tests across {AssemblyCount} assemblies",
-                allTests.Count, _testsByAssembly.Count);
+            _logger.LogInformation(
+                "Capturing per-test coverage for {TestCount} tests in {BatchCount} batches (size {BatchSize}) across {AssemblyCount} assemblies",
+                testCount, batches.Count, batchSize, _testsByAssembly.Count);
 
             var results = new ConcurrentBag<ICoverageRunResult>();
 
-            Parallel.ForEach(allTests,
+            Parallel.ForEach(batches,
                 new ParallelOptions { MaxDegreeOfParallelism = _countOfRunners },
-                testInfo =>
+                batch =>
                 {
-                    var result = RunThisAsync(async runner =>
-                        await runner.RunSingleTestForCoverageAsync(
-                            testInfo.Assembly, testInfo.Test, testInfo.TestId, confidence)
+                    var batchResults = RunThisAsync(async runner =>
+                        await runner.RunTestBatchForCoverageAsync(
+                            batch.Assembly, batch.Tests, batch.TestIds, confidence)
                             .ConfigureAwait(false))
                         .GetAwaiter().GetResult();
 
-                    results.Add(result);
+                    foreach (var result in batchResults)
+                    {
+                        results.Add(result);
+                    }
                 });
 
             _logger.LogInformation(
-                "Per-test coverage capture complete: {TestCount} tests captured",
-                results.Count);
+                "Per-test coverage capture complete: {TestCount} tests captured in {BatchCount} batches",
+                results.Count, batches.Count);
 
             return results;
         }
