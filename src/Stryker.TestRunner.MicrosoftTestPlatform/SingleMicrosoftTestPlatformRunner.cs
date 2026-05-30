@@ -84,13 +84,24 @@ public class SingleMicrosoftTestPlatformRunner : IDisposable
         // When testing a single mutant, activate it; otherwise use -1 (no mutation)
         var mutantId = mutants.Count == 1 ? mutants[0].Id : -1;
 
+        // Run only the tests that cover the active mutant (from coverage analysis). Without this, every
+        // mutant re-runs the whole suite, which dominates the run time on large suites. Mirrors the
+        // VSTest runner. A mutant flagged to run against all tests (AssessingTests.IsEveryTest) or a
+        // multi-mutant batch falls back to the full suite.
+        Func<TestNode, bool>? testFilter = null;
+        if (mutants.Count == 1 && mutants[0].AssessingTests is { IsEveryTest: false } assessingTests)
+        {
+            testFilter = node => _testDescriptions.TryGetValue(node.Uid, out var description)
+                && assessingTests.Contains(description.Id);
+        }
+
         if (_logger.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Debug))
         {
             _logger.LogDebug("{RunnerId}: Testing mutant(s) [{Mutants}] with active mutation ID: {MutantId}",
                 _runnerId, string.Join(",", mutants.Select(m => m.Id)), mutantId);
         }
 
-        return RunAllTestsAsync(assemblies, mutantId, mutants, update, timeoutCalc);
+        return RunAllTestsAsync(assemblies, mutantId, mutants, update, timeoutCalc, testFilter);
     }
 
     public async Task ResetServerAsync()
@@ -545,7 +556,8 @@ public class SingleMicrosoftTestPlatformRunner : IDisposable
         int mutantId,
         IReadOnlyList<IMutant>? mutants,
         TestUpdateHandler? update,
-        ITimeoutValueCalculator? timeoutCalc = null)
+        ITimeoutValueCalculator? timeoutCalc = null,
+        Func<TestNode, bool>? testFilter = null)
     {
         try
         {
@@ -555,7 +567,7 @@ public class SingleMicrosoftTestPlatformRunner : IDisposable
 
             foreach (var assembly in assemblies)
             {
-                var (result, timedOut, discoveredTests) = await RunAssemblyTestsAsync(assembly, timeoutCalc).ConfigureAwait(false);
+                var (result, timedOut, discoveredTests) = await RunAssemblyTestsAsync(assembly, timeoutCalc, testFilter).ConfigureAwait(false);
 
                 if (discoveredTests is not null)
                 {
@@ -619,7 +631,8 @@ public class SingleMicrosoftTestPlatformRunner : IDisposable
 
     internal virtual async Task<(TestRunResult? Result, bool TimedOut, List<TestNode>? DiscoveredTests)> RunAssemblyTestsAsync(
         string assembly,
-        ITimeoutValueCalculator? timeoutCalc)
+        ITimeoutValueCalculator? timeoutCalc,
+        Func<TestNode, bool>? testFilter = null)
     {
         if (!File.Exists(assembly))
         {
@@ -627,14 +640,14 @@ public class SingleMicrosoftTestPlatformRunner : IDisposable
         }
 
         var discoveredTests = GetDiscoveredTests(assembly);
-        
+
         TimeSpan? timeout = null;
         if (timeoutCalc is not null && discoveredTests is not null)
         {
             timeout = CalculateAssemblyTimeout(discoveredTests, timeoutCalc, assembly);
         }
 
-        var (testResults, timedOut) = await RunAssemblyTestsInternalAsync(assembly, null, timeout).ConfigureAwait(false);
+        var (testResults, timedOut) = await RunAssemblyTestsInternalAsync(assembly, testFilter, timeout).ConfigureAwait(false);
         
         return (testResults as TestRunResult, timedOut, discoveredTests);
     }
